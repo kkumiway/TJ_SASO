@@ -1,6 +1,6 @@
 """
-test26 (CIFAR10 변형): 3-way comparison — Freeze (예산) / Baseline / Anti-Freeze (top r_t)
-===========================================================================================
+test26 (CIFAR10 변형): 3-way comparison — Freeze (예산) / Baseline / LR Decay
+==============================================================================
 옵티마이저: Adam(lr 고정). Phase 1 Warmup 공통 후, Phase 2 에서 세 방법 비교.
 
   [A] Freeze: 매 step 전체 파라미터의 FREEZE_TARGET_FRACTION 만큼(반올림) 원소를 동결
@@ -13,12 +13,12 @@ test26 (CIFAR10 변형): 3-way comparison — Freeze (예산) / Baseline / Anti-
 
   [B] Baseline: 일반 Adam, 동결 없음.
 
-  [C] Anti-Freeze: 비-BN 풀에서 r_t 상위 k = round(ANTI_FREEZE_TOP_RT_FRACTION × N) 만
-      backup → step → restore (grad None·|g|≤eps → +∞).
+  [C] LR Decay: Phase 2 시작 시점에 lr × LR_DECAY_FACTOR(=0.8) 적용 후 일반 Adam.
+      Freeze가 전체 파라미터의 20%를 동결하는 것과 동등한 비교를 위한 방법.
 
   FREEZE_TARGET_FRACTIONS: Phase 2 를 각 fraction 에 대해 반복 (동일 warmup 스냅샷).
 
-Phase 2 순서: [Freeze ep N] → [Anti-Freeze ep N] → [Baseline ep N] → 반복.
+Phase 2 순서: [Freeze ep N] → [LR Decay ep N] → [Baseline ep N] → 반복.
 동일 epoch 안에서는 같은 batch 순서(loader_g 복원). 다음 epoch 커서는 [A] 한 번 소모 후 상태 사용.
 
 저장 경로·warmup ckpt 는 EXPERIMENT_TAG 로 분리.
@@ -127,11 +127,8 @@ WARMUP_CKPT_SEARCH_DIRS = [
 WARMUP_CKPT_FILENAME_TAGS = ('test26_cifar10', 'test24_cifar10')
 WARMUP_META_EXPERIMENT_TAGS_OK = frozenset({'test26_cifar10', 'test24_cifar10'})
 
-# [C] Anti-Freeze: BN 제외 풀에서 r_t = |g|/|m|, grad None·|g|≤eps → +∞ 후 상위 k만 복원
-ANTI_FREEZE_TOP_RT_FRACTION = 0.6   # k = round(fraction * N_non_bn)
-ANTI_FREEZE_EXCLUDE_BN = True
-# grad 가 있을 때 |g| 이 값 이하이면 r_t = +∞ (상위 후보; 0 이면 정확히 0 그래드만)
-ANTI_RT_GRAD_ABS_EPS = 0.0
+# [C] LR Decay: Phase 2 시작 시 lr 에 이 값을 곱함 (Freeze 20% 동결과 동등 비교)
+LR_DECAY_FACTOR = 0.8
 
 # [A] 예산형 동결: 전체 numel 대비 FREEZE_TARGET_FRACTION (아래 리스트 각각 실행)
 SKIP_BN_FREEZE = True
@@ -395,13 +392,10 @@ def save_warmup_checkpoint(path, *, model, optimizer, train_loader,
                             actual_warmup_epochs,
                             warmup_losses,
                             L_ema, r_ema,
-                            seed, dataset, use_pretrained,
-                            anti_freeze_top_rt_fraction,
-                            anti_freeze_exclude_bn,
-                            anti_rt_grad_abs_eps):
+                            seed, dataset, use_pretrained):
     """Warmup 종료 직후 model/optimizer/RNG/loader_g + 히스토리를 .pt 로 저장.
 
-    이 체크포인트로부터 Phase 2 (Baseline / Freeze / Anti-Freeze) 가 정확히
+    이 체크포인트로부터 Phase 2 (Baseline / Freeze / LR Decay) 가 정확히
     동일한 batch 순서로 출발할 수 있도록 모든 RNG state 를 함께 보존한다.
     """
     ckpt = {
@@ -433,9 +427,7 @@ def save_warmup_checkpoint(path, *, model, optimizer, train_loader,
             'auto_warmup': bool(AUTO_WARMUP),
             'warmup_rate_threshold': float(WARMUP_RATE_THRESHOLD),
             'experiment_tag': str(EXPERIMENT_TAG),
-            'anti_freeze_top_rt_fraction': float(anti_freeze_top_rt_fraction),
-            'anti_freeze_exclude_bn': bool(anti_freeze_exclude_bn),
-            'anti_rt_grad_abs_eps': float(anti_rt_grad_abs_eps),
+            'lr_decay_factor': float(LR_DECAY_FACTOR),
             'freeze_target_fractions': list(FREEZE_TARGET_FRACTIONS),
             'skip_bn_freeze': bool(SKIP_BN_FREEZE),
         },
@@ -683,122 +675,21 @@ def train_freeze_budget_epoch(
 
 
 # ========================================
-# Phase 2 [C]: r_t 상위 Anti-Freeze (grad None / |g|≈0 → +∞, BN 제외 가능)
-# ========================================
-def count_anti_pool_numel(model, exclude_bn=True):
-    """비-BN(옵션) 풀 원소 수 N."""
-    n = 0
-    for pname, p in model.named_parameters():
-        if exclude_bn and 'bn' in pname.lower():
-            continue
-        n += p.numel()
-    return n
-
-
-def train_anti_rt_top_epoch(
-    model_cr, optimizer_cr,
-    train_loader, epoch,
-    top_rt_fraction,
-    exclude_bn,
-    pool_numel,
-    grad_abs_eps,
-    step_losses_cr=None,
-    cr_freeze_ratio_step=None,
-    cr_rt_cutoff_step=None,
-):
-    """매 step: 비-BN 풀에서 r_t = |g|/|m| (grad 없음·|g|≈0 → +∞) 상위 k개 backup→step→restore."""
-    model_cr.train()
-    cr_run = 0.0
-    cr_correct = 0
-    cr_total = 0
-    k_tar = max(0, min(pool_numel, int(round(float(top_rt_fraction) * pool_numel))))
-
-    for batch_idx, (inputs, targets) in enumerate(train_loader):
-        inputs, targets = inputs.to(device), targets.to(device)
-
-        optimizer_cr.zero_grad()
-        loss_cr = compute_loss(model_cr, inputs, targets)
-        loss_cr.backward()
-
-        pieces = []
-        param_refs = []
-        for pname, p in model_cr.named_parameters():
-            if exclude_bn and 'bn' in pname.lower():
-                continue
-            param_refs.append((pname, p, p.numel()))
-            if p.grad is None:
-                r_cpu = torch.full(
-                    (p.numel(),), float('inf'), dtype=torch.float32, device='cpu')
-            else:
-                g = p.grad
-                st = optimizer_cr.state.get(p, {})
-                exp_avg = st.get('exp_avg')
-                m_prev = exp_avg if exp_avg is not None else g.detach().clone()
-                r_t = g.abs() / m_prev.abs().clamp(min=1e-30)
-                eps = max(0.0, float(grad_abs_eps))
-                r_t = r_t.masked_fill(g.detach().abs() <= eps, float('inf'))
-                r_cpu = r_t.detach().float().cpu().view(-1)
-            pieces.append(r_cpu)
-
-        saved_cr = {}
-        if pool_numel > 0 and k_tar > 0 and pieces:
-            r_all = torch.cat(pieces)
-            _, top_idx = torch.topk(r_all, k_tar, largest=True, sorted=False)
-            cand_flat = torch.zeros(pool_numel, dtype=torch.bool)
-            cand_flat[top_idx] = True
-            if cr_rt_cutoff_step is not None:
-                cr_rt_cutoff_step.append(float(r_all[top_idx].min().item()))
-            offset = 0
-            for pname, p, nel in param_refs:
-                sel = cand_flat[offset:offset + nel].view(p.shape).to(p.device)
-                offset += nel
-                if sel.any():
-                    saved_cr[pname] = (p, p.data.clone(), sel)
-        else:
-            if cr_rt_cutoff_step is not None:
-                cr_rt_cutoff_step.append(float('nan'))
-
-        torch.nn.utils.clip_grad_norm_(model_cr.parameters(), max_norm=1.0)
-        optimizer_cr.step()
-        with torch.no_grad():
-            for pname, (p, saved, fm) in saved_cr.items():
-                p.data[fm] = saved[fm]
-
-        if step_losses_cr is not None:
-            step_losses_cr.append(loss_cr.item())
-        if cr_freeze_ratio_step is not None:
-            cr_freeze_ratio_step.append(
-                k_tar / pool_numel * 100 if pool_numel > 0 else 0.0)
-
-        cr_run += loss_cr.item()
-        with torch.no_grad():
-            o = model_cr(inputs)
-            _, pr = o.max(1)
-            cr_correct += pr.eq(targets).sum().item()
-            cr_total += targets.size(0)
-
-    n = len(train_loader)
-    cr_acc = 100. * cr_correct / cr_total if cr_total > 0 else 0.0
-    return cr_run / n, cr_acc
-
-
-# ========================================
 # Plotting helpers
 # ========================================
 def _ensure_dir(p):
     os.makedirs(p, exist_ok=True)
 
 
-def plot_compare_loss_curves(warmup_losses, freeze_losses, baseline_losses, anti_losses,
-                             out_path, freeze_target_fraction=None, anti_top_rt_fraction=None,
-                             anti_exclude_bn=None):
-    """Freeze (예산) / Baseline / Anti-Freeze (top r_t) — train loss 비교"""
+def plot_compare_loss_curves(warmup_losses, freeze_losses, baseline_losses, lrdecay_losses,
+                             out_path, freeze_target_fraction=None):
+    """Freeze (예산) / Baseline / LR Decay — train loss 비교"""
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
     n_w = len(warmup_losses)
-    n_p = max(len(freeze_losses), len(baseline_losses), len(anti_losses))
+    n_p = max(len(freeze_losses), len(baseline_losses), len(lrdecay_losses))
     if n_w + n_p == 0:
         return
     epochs_all = np.arange(1, n_w + n_p + 1)
@@ -806,17 +697,11 @@ def plot_compare_loss_curves(warmup_losses, freeze_losses, baseline_losses, anti
     def _concat(w, p): return list(w) + list(p)
     fr_loss = _concat(warmup_losses, freeze_losses)
     bl_loss = _concat(warmup_losses, baseline_losses)
-    cr_loss = _concat(warmup_losses, anti_losses)
+    cr_loss = _concat(warmup_losses, lrdecay_losses)
 
     ft = freeze_target_fraction if freeze_target_fraction is not None else FREEZE_TARGET_FRACTIONS[0]
-    f = anti_top_rt_fraction if anti_top_rt_fraction is not None else ANTI_FREEZE_TOP_RT_FRACTION
-    exbn = ANTI_FREEZE_EXCLUDE_BN if anti_exclude_bn is None else anti_exclude_bn
     freeze_label = f'Freeze ({ft*100:.0f}% of weights, low-r_t priority)'
-    cr_label = (
-        f'Anti-Freeze (top-{f*100:.0f}% r_t non-BN, restore)'
-        if exbn else
-        f'Anti-Freeze (top-{f*100:.0f}% r_t all, restore)'
-    )
+    cr_label = f'LR Decay (lr×{LR_DECAY_FACTOR})'
 
     fig, ax = plt.subplots(1, 1, figsize=(9, 5))
     ax.plot(epochs_all[:len(bl_loss)], bl_loss, color='#1f77b4', label='Baseline', linewidth=1.8)
@@ -835,7 +720,7 @@ def plot_compare_loss_curves(warmup_losses, freeze_losses, baseline_losses, anti
     bl = bl_loss[-1] if bl_loss else float('nan')
     cl = cr_loss[-1] if cr_loss else float('nan')
     fig.suptitle(
-        f'Same warmup checkpoint, Adam lr fixed | Last: F {fl:.4f}  B {bl:.4f}  Anti {cl:.4f}'
+        f'Same warmup checkpoint | Last: F {fl:.4f}  B {bl:.4f}  LRDecay {cl:.4f}'
     )
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     fig.savefig(out_path, dpi=120)
@@ -843,21 +728,21 @@ def plot_compare_loss_curves(warmup_losses, freeze_losses, baseline_losses, anti
 
 
 # ========================================
-# Main Training (Warmup + Phase 2: Freeze / Anti-Freeze / Baseline)
+# Main Training (Warmup + Phase 2: Freeze / LR Decay / Baseline)
 # ========================================
 if __name__ == '__main__':
     print("="*80)
-    print(f"test26_cifar10 ({EXPERIMENT_TAG}): 3-way — Freeze(예산) / Baseline / Anti-Freeze(top r_t)")
+    print(f"test26_cifar10 ({EXPERIMENT_TAG}): 3-way — Freeze(예산) / Baseline / LR Decay")
     print(f"  Dataset={DATASET}, Adam(lr={LEARNING_RATE})")
     print(f"  [A] Freeze: K=round(f×N_total) per step; low r_t first (non-BN r_t>0 → r_t=0 → BN)")
     print(f"      fractions: {[int(round(x*100)) for x in FREEZE_TARGET_FRACTIONS]}%  |  SKIP_BN_FREEZE={SKIP_BN_FREEZE}")
-    print(f"  [C] Anti: non-BN r_t 상위 {ANTI_FREEZE_TOP_RT_FRACTION*100:.0f}% 복원 | eps={ANTI_RT_GRAD_ABS_EPS}")
+    print(f"  [C] LR Decay: Phase 2 시작 시 lr×{LR_DECAY_FACTOR} (= {LEARNING_RATE * LR_DECAY_FACTOR:.2e}), 이후 일반 Adam")
     print("="*80)
     print(f"Random Seeds: {RANDOM_SEEDS}")
-    print(f"Learning Rate: {LEARNING_RATE} (전 구간 고정)")
+    print(f"Learning Rate: {LEARNING_RATE} (전 구간 고정, LR Decay 제외)")
     print(f"[A] Freeze       : 전체 numel 예산, 작은 r_t 우선, 부족 시 0·BN")
     print(f"[B] Baseline     : 일반 Adam")
-    print(f"[C] Anti-Freeze  : 비-BN 풀 r_t 상위 k, backup/step/restore")
+    print(f"[C] LR Decay     : Phase 2 시작 시 lr×{LR_DECAY_FACTOR}, 이후 일반 Adam")
     if AUTO_WARMUP:
         print(f"Warmup: AUTO EMA (β_L={WARMUP_LOSS_EMA_BETA}, β_r={WARMUP_RATE_EMA_BETA}, τ={WARMUP_RATE_THRESHOLD}, max={MAX_WARMUP_EPOCHS})")
     else:
@@ -993,9 +878,6 @@ if __name__ == '__main__':
                     L_ema=L_ema, r_ema=r_ema,
                     seed=random_seed, dataset=DATASET,
                     use_pretrained=USE_PRETRAINED,
-                    anti_freeze_top_rt_fraction=ANTI_FREEZE_TOP_RT_FRACTION,
-                    anti_freeze_exclude_bn=ANTI_FREEZE_EXCLUDE_BN,
-                    anti_rt_grad_abs_eps=ANTI_RT_GRAD_ABS_EPS,
                 )
 
         current_warmup_epochs = actual_warmup_epochs
@@ -1058,7 +940,7 @@ if __name__ == '__main__':
             optimizer_bl = optim.Adam(model_bl.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
             optimizer_bl.load_state_dict(copy.deepcopy(warmup_optim_snapshot))
 
-            # ── Anti-Freeze (top r_t)
+            # ── LR Decay (Phase 2 시작 시 lr×LR_DECAY_FACTOR, 이후 일반 Adam)
             if USE_PRETRAINED:
                 model_cr = load_pretrained_resnet18(num_classes=model_config['num_classes']).to(device)
             else:
@@ -1068,15 +950,12 @@ if __name__ == '__main__':
                     num_blocks=[2, 2, 2, 2]
                 ).to(device)
             model_cr.load_state_dict(copy.deepcopy(warmup_model_snapshot))
-            optimizer_cr = optim.Adam(model_cr.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+            lr_decayed = LEARNING_RATE * LR_DECAY_FACTOR
+            optimizer_cr = optim.Adam(model_cr.parameters(), lr=lr_decayed, weight_decay=WEIGHT_DECAY)
             optimizer_cr.load_state_dict(copy.deepcopy(warmup_optim_snapshot))
-
-            anti_pool_numel = count_anti_pool_numel(model_cr, exclude_bn=ANTI_FREEZE_EXCLUDE_BN)
-            anti_k_tar = max(0, min(anti_pool_numel, int(round(
-                ANTI_FREEZE_TOP_RT_FRACTION * anti_pool_numel))))
-            print(f"\n  [Anti-Freeze] 비-BN 풀 N={anti_pool_numel}, 매 step r_t 상위 k={anti_k_tar} "
-                  f"({100.0 * anti_k_tar / anti_pool_numel:.2f}%)" if anti_pool_numel > 0 else
-                  "\n  [Anti-Freeze] 비-BN 풀 없음")
+            for pg in optimizer_cr.param_groups:
+                pg['lr'] = lr_decayed
+            print(f"\n  [LR Decay] lr={LEARNING_RATE} × {LR_DECAY_FACTOR} = {lr_decayed:.2e}")
 
             cur_loader_g = post_warmup_rng['loader_g']
 
@@ -1086,8 +965,6 @@ if __name__ == '__main__':
 
             bl_losses, bl_losses_step = [], []
             cr_losses, cr_losses_step = [], []
-            cr_freeze_ratio_step = []
-            cr_rt_cutoff_step = []
 
             steps_per_epoch = len(train_loader)
             phase2_epochs = MAX_TOTAL_EPOCHS - current_warmup_epochs
@@ -1128,26 +1005,15 @@ if __name__ == '__main__':
 
                 _restore_loader_g(cur_loader_g)
 
-                print(f"\n[C] Anti-Freeze — top r_t (lr={LEARNING_RATE})")
-                cr_loss, _ = train_anti_rt_top_epoch(
+                print(f"\n[C] LR Decay — lr={lr_decayed:.2e}")
+                cr_loss, _ = train_plain_epoch(
                     model_cr, optimizer_cr,
                     train_loader, global_epoch,
-                    ANTI_FREEZE_TOP_RT_FRACTION,
-                    ANTI_FREEZE_EXCLUDE_BN,
-                    anti_pool_numel,
-                    ANTI_RT_GRAD_ABS_EPS,
-                    step_losses_cr=cr_losses_step,
-                    cr_freeze_ratio_step=cr_freeze_ratio_step,
-                    cr_rt_cutoff_step=cr_rt_cutoff_step,
+                    step_losses=cr_losses_step,
                 )
 
                 cr_losses.append(cr_loss)
-                cr_f_tail = cr_freeze_ratio_step[-steps_per_epoch:]
-                cr_tau_tail = cr_rt_cutoff_step[-steps_per_epoch:]
-                avg_cr = float(np.mean(cr_f_tail)) if cr_f_tail else 0.0
-                avg_tau_cr = float(np.mean(cr_tau_tail)) if cr_tau_tail else float('nan')
-                print(f"  Loss={cr_loss:.4f}  |  복원 비율≈{avg_cr:.2f}% (target {ANTI_FREEZE_TOP_RT_FRACTION*100:.1f}%)"
-                      f"  |  min r_t in top-k≈{avg_tau_cr:.4g}")
+                print(f"  Loss={cr_loss:.4f}")
 
                 _restore_loader_g(cur_loader_g)
                 print(f"\n[B] Baseline  (no freeze, lr={LEARNING_RATE})")
@@ -1159,7 +1025,7 @@ if __name__ == '__main__':
                 print(f"  Loss={bl_loss:.4f}")
 
                 print(f"\n  ── Epoch {global_epoch+1} train loss ──"
-                      f"  Freeze={fr_loss:.4f}  Anti={cr_loss:.4f}  Baseline={bl_loss:.4f}")
+                      f"  Freeze={fr_loss:.4f}  LRDecay={cr_loss:.4f}  Baseline={bl_loss:.4f}")
 
                 cur_loader_g = next_loader_g
 
@@ -1173,9 +1039,6 @@ if __name__ == '__main__':
             baseline_last_loss = bl_all_losses[-1] if bl_all_losses else float('nan')
             fr_last_loss = fr_all_losses[-1] if fr_all_losses else float('nan')
             cr_last_loss = cr_all_losses[-1] if cr_all_losses else float('nan')
-            cr_avg_total = (
-                sum(cr_freeze_ratio_step) / len(cr_freeze_ratio_step)
-                if cr_freeze_ratio_step else 0.0)
             fr_avg_nz_total = (
                 sum(fr_nz_freeze_ratio_step) / len(fr_nz_freeze_ratio_step)
                 if fr_nz_freeze_ratio_step else 0.0)
@@ -1187,8 +1050,7 @@ if __name__ == '__main__':
             print(f"    [Freeze]       Last train loss={fr_last_loss:.4f}  "
                   f"Avg 동결/전체≈{fr_avg_tot_eq:.2f}%  Avg 동결%(nz)≈{fr_avg_nz_total:.2f}%")
             print(f"    [Baseline]     Last train loss={baseline_last_loss:.4f}")
-            print(f"    [Anti-Freeze]  Last train loss={cr_last_loss:.4f}  "
-                  f"Avg 복원비율(비-BN)≈{cr_avg_total:.2f}%")
+            print(f"    [LR Decay]     Last train loss={cr_last_loss:.4f}")
 
             init_type = 'pretrained' if USE_PRETRAINED else 'random'
             out_dir = (f"results/test26_cifar10_3way_adam_{init_type}_{DATASET.lower()}_"
@@ -1200,8 +1062,6 @@ if __name__ == '__main__':
                 warmup_losses, fr_losses, bl_losses, cr_losses,
                 os.path.join(out_dir, 'compare_curves.png'),
                 freeze_target_fraction=freeze_target_fraction,
-                anti_top_rt_fraction=ANTI_FREEZE_TOP_RT_FRACTION,
-                anti_exclude_bn=ANTI_FREEZE_EXCLUDE_BN,
             )
 
             def _per_epoch(step_list):
@@ -1214,8 +1074,6 @@ if __name__ == '__main__':
                 return out
 
             fr_freeze_ratio_per_epoch = _per_epoch(fr_freeze_ratio_step)
-            cr_freeze_ratio_per_epoch = _per_epoch(cr_freeze_ratio_step)
-            cr_rt_min_in_topk_per_epoch = _per_epoch(cr_rt_cutoff_step)
             fr_nz_freeze_ratio_per_epoch = _per_epoch(fr_nz_freeze_ratio_step)
 
             seed_result = {
@@ -1235,18 +1093,10 @@ if __name__ == '__main__':
                 'baseline_losses': bl_all_losses,
                 'baseline_losses_step': bl_losses_step,
                 'baseline_phase2_losses': bl_losses,
-                'cr_losses': cr_all_losses,
-                'cr_losses_step': cr_losses_step,
-                'cr_phase2_losses': cr_losses,
-                'cr_freeze_ratio_step': cr_freeze_ratio_step,
-                'cr_freeze_ratio_per_epoch': cr_freeze_ratio_per_epoch,
-                'cr_rt_cutoff_step': cr_rt_cutoff_step,
-                'cr_rt_min_in_topk_per_epoch': cr_rt_min_in_topk_per_epoch,
-                'anti_freeze_top_rt_fraction': ANTI_FREEZE_TOP_RT_FRACTION,
-                'anti_freeze_exclude_bn': ANTI_FREEZE_EXCLUDE_BN,
-                'anti_rt_grad_abs_eps': ANTI_RT_GRAD_ABS_EPS,
-                'anti_k_target': anti_k_tar,
-                'anti_pool_numel': anti_pool_numel,
+                'lrdecay_losses': cr_all_losses,
+                'lrdecay_losses_step': cr_losses_step,
+                'lrdecay_phase2_losses': cr_losses,
+                'lr_decay_factor': LR_DECAY_FACTOR,
                 'out_dir': out_dir,
             }
             results_by_fraction[freeze_target_fraction].append(seed_result)
@@ -1254,8 +1104,8 @@ if __name__ == '__main__':
             print(f"\n  Seed {random_seed}  f={freeze_target_fraction} Summary:")
             print(f"    [Freeze]       Last train loss: {fr_last_loss:.4f}  | Avg 동결/전체: {fr_avg_tot_eq:.2f}%  | Avg 동결%(nz): {fr_avg_nz_total:.2f}%")
             print(f"    [Baseline]     Last train loss: {baseline_last_loss:.4f}")
-            print(f"    [Anti-Freeze]  Last train loss: {cr_last_loss:.4f}  | Avg 복원 비율: {cr_avg_total:.2f}%")
-            print(f"    Δ (Anti − Baseline) loss: {cr_last_loss - baseline_last_loss:+.4f}")
+            print(f"    [LR Decay]     Last train loss: {cr_last_loss:.4f}")
+            print(f"    Δ (LRDecay − Baseline) loss: {cr_last_loss - baseline_last_loss:+.4f}")
             print(f"    Δ (Freeze − Baseline) loss: {fr_last_loss - baseline_last_loss:+.4f}")
             print(f"    Total Epochs: {total_epochs} (Warmup {current_warmup_epochs} + Phase 2 {post_warmup_epochs})")
 
@@ -1273,32 +1123,26 @@ if __name__ == '__main__':
         'learning_rate': LEARNING_RATE,
         'freeze_target_fractions': FREEZE_TARGET_FRACTIONS,
         'skip_bn_freeze': SKIP_BN_FREEZE,
-        'anti_freeze_top_rt_fraction': ANTI_FREEZE_TOP_RT_FRACTION,
-        'anti_freeze_exclude_bn': ANTI_FREEZE_EXCLUDE_BN,
-        'anti_rt_grad_abs_eps': ANTI_RT_GRAD_ABS_EPS,
+        'lr_decay_factor': LR_DECAY_FACTOR,
         'auto_warmup': AUTO_WARMUP,
         'max_total_epochs': MAX_TOTAL_EPOCHS,
         'methods': [
             'freeze_budget_low_rt_restore',
             'baseline_no_freeze',
-            'anti_freeze_top_rt_restore',
+            'lr_decay',
         ],
         'warmup_save': WARMUP_SAVE,
         'warmup_skip': WARMUP_SKIP,
         'warmup_ckpt_dir': WARMUP_CKPT_DIR,
         'case_strategy': {
-            'lr_schedule': 'fixed Adam lr (step LR 없음)',
+            'lr_schedule': 'fixed Adam lr (step LR 없음, LR Decay 제외)',
             'freeze_bottom': (
                 f'K=round(f×N_total) per step; r_t=|g|/|exp_avg|. '
                 f'SKIP_BN_FREEZE={SKIP_BN_FREEZE}: 우선 비-BN에서 r_t>0(+∞) 오름차순 → '
                 f'비-BN r_t≈0 → BN 오름차순. fractions={FREEZE_TARGET_FRACTIONS}.'
             ),
             'baseline': 'no freeze, plain Adam — same warmup checkpoint',
-            'anti_freeze': (
-                f'BN 제외={ANTI_FREEZE_EXCLUDE_BN}. r_t=|g|/|exp_avg| (grad None→전부+∞; '
-                f'|g|≤{ANTI_RT_GRAD_ABS_EPS}→+∞). 매 step 상위 '
-                f'{ANTI_FREEZE_TOP_RT_FRACTION*100:.1f}% 를 backup→Adam step→restore.'
-            ),
+            'lr_decay': f'Phase 2 시작 시 lr×{LR_DECAY_FACTOR}, 이후 일반 Adam.',
         },
         'results_by_fraction': {
             str(f): results_by_fraction[f] for f in FREEZE_TARGET_FRACTIONS
@@ -1306,7 +1150,7 @@ if __name__ == '__main__':
     }
 
     result_filename = (
-        f'results/test26_cifar10_3way_adam_{init_type}_{DATASET.lower()}_all_seeds_multifrac.pkl'
+        f'results/test26_cifar10_lrdecay_adam_{init_type}_{DATASET.lower()}_all_seeds_multifrac.pkl'
     )
     with open(result_filename, 'wb') as f:
         pickle.dump(all_results, f)
@@ -1321,12 +1165,7 @@ if __name__ == '__main__':
         print(f"\n--- freeze target = {pct}% of all params ---")
         baseline_last = np.array([r['baseline_losses'][-1] for r in msr])
         fr_last = np.array([r['freeze_losses'][-1] for r in msr])
-        cr_last = np.array([r['cr_losses'][-1] for r in msr])
-        cr_ratios = np.array([
-            sum(r['cr_freeze_ratio_step']) / len(r['cr_freeze_ratio_step'])
-            if r['cr_freeze_ratio_step'] else 0.0
-            for r in msr
-        ])
+        cr_last = np.array([r['lrdecay_losses'][-1] for r in msr])
         fr_nz_ratios = np.array([
             sum(r['fr_nz_freeze_ratio_step']) / len(r['fr_nz_freeze_ratio_step'])
             if r['fr_nz_freeze_ratio_step'] else 0.0
@@ -1340,24 +1179,21 @@ if __name__ == '__main__':
         for r in msr:
             fb = r['freeze_losses'][-1]
             bb = r['baseline_losses'][-1]
-            cb = r['cr_losses'][-1]
-            cr_str = ", ".join([f"{v:.1f}%" for v in r.get('cr_freeze_ratio_per_epoch', [])])
+            cb = r['lrdecay_losses'][-1]
             nz_str = ", ".join([f"{v:.1f}%" for v in r.get('fr_nz_freeze_ratio_per_epoch', [])])
             tot_str = ", ".join([f"{v:.1f}%" for v in r.get('fr_freeze_ratio_per_epoch', [])])
-            print(f"  Seed {r['random_seed']:>5d}: F={fb:.4f} | B={bb:.4f} | Anti={cb:.4f} "
+            print(f"  Seed {r['random_seed']:>5d}: F={fb:.4f} | B={bb:.4f} | LRDecay={cb:.4f} "
                   f"| Warmup {r['warmup_epochs']}ep | Phase2 {r['total_epochs']-r['warmup_epochs']}ep")
             if tot_str:
                 print(f"           Freeze /전체% per ep: [{tot_str}]")
             if nz_str:
                 print(f"           Freeze /(비-BN r_t>0)% per ep: [{nz_str}]")
-            if cr_str:
-                print(f"           Anti 복원% per epoch (non-BN denom): [{cr_str}]")
         print("-"*60)
-        print(f"  [{pct}%] [Freeze]  Last: {fr_last.mean():.4f} ± {fr_last.std():.4f}  |  "
+        print(f"  [{pct}%] [Freeze]   Last: {fr_last.mean():.4f} ± {fr_last.std():.4f}  |  "
               f"Avg 동결/전체: {fr_tot_ratios.mean():.2f}%  |  Avg 동결%(nz): {fr_nz_ratios.mean():.2f}%")
         print(f"  [{pct}%] [Baseline] Last: {baseline_last.mean():.4f} ± {baseline_last.std():.4f}")
-        print(f"  [{pct}%] [Anti]     Last: {cr_last.mean():.4f} ± {cr_last.std():.4f}  |  Avg 복원%: {cr_ratios.mean():.2f}%")
-        print(f"  [{pct}%] Δ(Anti−Base) last: {(cr_last-baseline_last).mean():+.4f}  |  "
+        print(f"  [{pct}%] [LRDecay]  Last: {cr_last.mean():.4f} ± {cr_last.std():.4f}")
+        print(f"  [{pct}%] Δ(LRDecay−Base) last: {(cr_last-baseline_last).mean():+.4f}  |  "
               f"Δ(Freeze−Base): {(fr_last-baseline_last).mean():+.4f}")
     print("="*80)
     print("All Training Complete!")
