@@ -47,9 +47,6 @@ import pickle
 import random
 from collections import defaultdict
 
-# Toronto.edu 서버가 자주 503을 반환해서 PyTorch 공식 AWS 미러로 교체
-datasets.CIFAR10.url = "https://ossci-datasets.s3.amazonaws.com/cifar-10-python.tar.gz"
-datasets.CIFAR100.url = "https://ossci-datasets.s3.amazonaws.com/cifar-100-python.tar.gz"
 
 # ========================================
 # Random Seed 고정 (재현성을 위해)
@@ -128,11 +125,11 @@ WARMUP_CKPT_FILENAME_TAGS = ('test26_cifar10', 'test24_cifar10')
 WARMUP_META_EXPERIMENT_TAGS_OK = frozenset({'test26_cifar10', 'test24_cifar10'})
 
 # [C] LR Decay: Phase 2 시작 시 lr 에 이 값을 곱함 (Freeze 20% 동결과 동등 비교)
-LR_DECAY_FACTOR = 0.8
+LR_DECAY_FACTOR = 0.7
 
 # [A] 예산형 동결: 전체 numel 대비 FREEZE_TARGET_FRACTION (아래 리스트 각각 실행)
 SKIP_BN_FREEZE = True
-FREEZE_TARGET_FRACTIONS = [0.2]
+FREEZE_TARGET_FRACTIONS = [0.3]
 
 
 # ========================================
@@ -252,7 +249,7 @@ def load_dataset(dataset_name, batch_size=128, seed=82):
             transforms.ToTensor(),
             transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616))
         ])
-        train_dataset = datasets.CIFAR10(root='../data', train=True, download=True, transform=train_transform)
+        train_dataset = datasets.CIFAR10(root='C:/Users/tempuser/temp_TJ/data', train=True, download=False, transform=train_transform)
 
     elif dataset_name == 'CIFAR100':
         train_transform = transforms.Compose([
@@ -261,7 +258,7 @@ def load_dataset(dataset_name, batch_size=128, seed=82):
             transforms.ToTensor(),
             transforms.Normalize((0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761))
         ])
-        train_dataset = datasets.CIFAR100(root='../data', train=True, download=True, transform=train_transform)
+        train_dataset = datasets.CIFAR100(root='C:/Users/tempuser/temp_TJ/data', train=True, download=False, transform=train_transform)
     else:
         raise ValueError(f"Unknown dataset: {dataset_name}. Use 'CIFAR10' or 'CIFAR100'.")
 
@@ -1150,7 +1147,7 @@ if __name__ == '__main__':
     }
 
     result_filename = (
-        f'results/test26_cifar10_lrdecay_adam_{init_type}_{DATASET.lower()}_all_seeds_multifrac.pkl'
+        f'results/test26_cifar10_lrdecay_adam_{init_type}_{DATASET.lower()}_seed{random_seed}_freeze{pct_tag}pct.pkl'
     )
     with open(result_filename, 'wb') as f:
         pickle.dump(all_results, f)
