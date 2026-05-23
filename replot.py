@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 # ========================================
 # CONFIG — 여기만 수정
 # ========================================
-PKL_PATH = 'results/test26_cifar10_lrdecay_adam_random_cifar10_seed100_freeze30pct.pkl'
+PKL_PATH = 'results/test26_cifar10_lrdecay_adam_random_cifar10_seed82_freeze20pct_0522.pkl'
 
 # 그릴 freeze fraction ('all' 이면 pkl 안의 모든 fraction 그림)
 TARGET_FRACTION = 'all'   # 예: 0.2  또는  'all'
@@ -39,7 +39,7 @@ def plot_curves(warmup_losses, freeze_losses, baseline_losses, lrdecay_losses,
     n_total = len(freeze_losses)
     epochs = np.arange(1, n_total + 1)
 
-    freeze_label = f'Freeze ({int(round(freeze_fraction*100))}% of weights, low-r_t)'
+    freeze_label = f'Freeze ({int(round(freeze_fraction*100))}% of weights, high-q)'
     lrdecay_label = f'LR Decay (lr×{lr_decay_factor})'
 
     fig, ax = plt.subplots(figsize=(9, 5))
@@ -104,7 +104,7 @@ def main():
                 lr_decay_factor = r.get('lr_decay_factor', data.get('lr_decay_factor', '?'))
 
                 save_dir = out_base if out_base else r['out_dir']
-                fname = f'compare_curves_replot_seed{seed}_f{pct}pct.png'
+                fname = f'compare_curves_replot_seed{seed}_f{pct}pct_0522.png'
                 out_path = os.path.join(save_dir, fname)
 
                 plot_curves(
